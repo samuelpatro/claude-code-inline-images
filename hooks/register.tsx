@@ -8,8 +8,20 @@ type Cells = { columns: number; rows: number }
 const MARKER = /\[Image #(\d+)\]/g
 const IMAGE_PATH = /\/[^\s'"`<>|;]+\.(?:png|jpe?g|gif|webp|heic|tiff?|bmp)\b/gi
 const CMUX = '/Applications/cmux.app/Contents/Resources/bin/cmux'
-const MAC_CACHE = '/private/tmp/inline-images-cache'
-const LINUX_CACHE = '/tmp/inline-images-cache'
+// The ImageMagick decoder for each extension. Naming it keeps ImageMagick from
+// picking one by the file's content, so an SVG or PostScript file saved under
+// an image name never reaches those decoders (or Ghostscript).
+const MAGICK_CODERS: Record<string, string> = {
+  png: 'png',
+  jpg: 'jpeg',
+  jpeg: 'jpeg',
+  gif: 'gif',
+  webp: 'webp',
+  heic: 'heic',
+  tif: 'tiff',
+  tiff: 'tiff',
+  bmp: 'bmp',
+}
 
 // Terminal cells are about twice as tall as they are wide, and ~8 px wide.
 const CELL_ASPECT = 0.5
@@ -58,8 +70,8 @@ let pasteRoots: string[] | undefined
 let isMac = true
 // Whether the toast about a failed `identify` run was shown.
 let isSizingWarned = false
-// The thumbnail folder, made once.
-let cacheReady: Promise<unknown> | undefined
+// The thumbnail folder, found and made once.
+let cacheFolder: Promise<string> | undefined
 // The image paths each tool row names. A draw scans a row's input again only
 // when its text grew, not on every redraw.
 const namedByRow = new Map<string, { size: number; paths: string[] }>()
@@ -351,33 +363,74 @@ type Size = { width: number; height: number }
 async function pictureOf($: EngineInterface, path: string, mtimeMs: number, size: Size): Promise<Picture | null> {
   const longSide = Math.max(size.width, size.height)
   if (/\.png$/i.test(path) && longSide <= THUMB_PX) return { path, thumb: path, ...size }
-  const cache = isMac ? MAC_CACHE : LINUX_CACHE
+  const input = isMac ? path : magickInputOf(path)
+  if (input === undefined) return null
+  cacheFolder ??= cacheFolderOf($)
+  const cache = await cacheFolder.catch(() => {
+    cacheFolder = undefined
+    return undefined
+  })
+  if (cache === undefined) return null
   const thumb = `${cache}/${hashOf(`${path}:${mtimeMs}`)}.png`
   if (!(await $.fs.exists(thumb))) {
-    cacheReady ??= $.process.run([isMac ? '/bin/mkdir' : 'mkdir', '-p', cache])
-    await cacheReady
-    // `sips -Z` also scales up, so a small image keeps its own size. `[0]` is
-    // the first frame, so an animated GIF makes one PNG and not one per frame.
+    // `sips -Z` also scales up, so a small image keeps its own size.
     const side = String(Math.min(THUMB_PX, longSide))
     const argv = isMac
       ? ['/usr/bin/sips', '-s', 'format', 'png', '-Z', side, path, '--out', thumb]
-      : ['convert', `${path}[0]`, '-thumbnail', `${side}x${side}`, thumb]
+      : ['convert', input, '-thumbnail', `${side}x${side}`, `png:${thumb}`]
     const made = await $.process.run(argv)
     if (made.exitCode !== 0) {
-      cacheReady = undefined // the folder may have been cleaned away
+      cacheFolder = undefined // the folder may have been cleaned away
       return null
     }
   }
   return { path, thumb, ...size }
 }
 
+/**
+ * The folder thumbnails are kept in, made if missing: the user's own cache
+ * folder, never a shared one such as /tmp, where another user could make it
+ * first or leave links in it.
+ */
+async function cacheFolderOf($: EngineInterface): Promise<string> {
+  const base = isMac
+    ? (await $.process.run(['/usr/bin/getconf', 'DARWIN_USER_CACHE_DIR'])).stdout.trim()
+    : await linuxCacheOf($)
+  if (!base.startsWith('/')) throw new Error(`inline-images: no cache folder (${base || 'empty'})`)
+  const folder = `${base.replace(/\/+$/, '')}/inline-images`
+  const made = await $.process.run([isMac ? '/bin/mkdir' : 'mkdir', '-p', '-m', '700', folder])
+  if (made.exitCode !== 0) throw new Error(`inline-images: ${made.stderr.trim()}`)
+  return folder
+}
+
+/** XDG_CACHE_HOME when it is an absolute path, as the XDG spec asks, else ~/.cache. */
+async function linuxCacheOf($: EngineInterface): Promise<string> {
+  const xdg = await $.env.get('XDG_CACHE_HOME')
+  if (xdg?.startsWith('/')) return xdg
+  const home = await $.env.get('HOME')
+  return home ? `${home.replace(/\/+$/, '')}/.cache` : ''
+}
+
+/**
+ * The file as ImageMagick should read it: its decoder named, and `[0]` for
+ * the first frame, so an animated GIF gives one size and one PNG.
+ */
+function magickInputOf(path: string): string | undefined {
+  const coder = MAGICK_CODERS[path.slice(path.lastIndexOf('.') + 1).toLowerCase()]
+  return coder ? `${coder}:${path}[0]` : undefined
+}
+
 /** The pixel sizes of these image files, from one `sips` or `identify` run; undefined for a file it cannot read. */
 async function sizesOf($: EngineInterface, files: string[]): Promise<(Size | undefined)[]> {
   if (files.length === 0) return []
+  const inputs = isMac ? files : files.flatMap(file => magickInputOf(file) ?? [])
+  // A file ImageMagick has no decoder named for is left out, so it is sized as
+  // missing below.
+  if (inputs.length === 0) return files.map(() => undefined)
   // `identify` prints the sizes the way `sips` does, so one pattern reads both.
   const argv = isMac
-    ? ['/usr/bin/sips', '-g', 'pixelWidth', '-g', 'pixelHeight', ...files]
-    : ['identify', '-ping', '-format', 'pixelWidth: %w\npixelHeight: %h\n', ...files.map(file => `${file}[0]`)]
+    ? ['/usr/bin/sips', '-g', 'pixelWidth', '-g', 'pixelHeight', ...inputs]
+    : ['identify', '-ping', '-format', 'pixelWidth: %w\npixelHeight: %h\n', ...inputs]
   const { exitCode, stdout } = await $.process.run(argv)
   const found = [...stdout.matchAll(/pixelWidth: (\S+)\s+pixelHeight: (\S+)/g)]
   if (exitCode !== 0 || found.length !== files.length) {
@@ -430,7 +483,7 @@ async function openFile($: EngineInterface, path: string, inCmux: boolean): Prom
 /**
  * `xdg-open` waits for the viewer in a desktop it does not know (sway,
  * Hyprland), and `$.process.run` kills it, viewer included, after 30 s. A
- * spawned child lives until it exits.
+ * spawned child lives until it exits or the mod unloads.
  */
 async function xdgOpen($: EngineInterface, path: string): Promise<{ exitCode: number; stderr: string }> {
   const child = $.process.spawn({ argv: ['xdg-open', path] })
@@ -547,9 +600,11 @@ async function pasteFolderOf($: EngineInterface, now: number): Promise<string> {
 async function pasteRootsOf($: EngineInterface): Promise<string[]> {
   const uid = (await $.process.run([isMac ? '/usr/bin/id' : 'id', '-u'])).stdout.trim()
   if (!isMac) {
-    // Claude Code nests its folder in CLAUDE_CODE_TMPDIR, else the system's temp folder.
-    const base = (await $.env.get('CLAUDE_CODE_TMPDIR')) || (await $.env.get('TMPDIR')) || '/tmp'
-    return [`${base.replace(/\/+$/, '')}/claude-${uid}`]
+    // Claude Code nests its folder in CLAUDE_CODE_TMPDIR, else the system's
+    // temp folder. Each is checked, as a missing one costs nothing.
+    const bases = [await $.env.get('CLAUDE_CODE_TMPDIR'), await $.env.get('TMPDIR'), '/tmp']
+    const roots = bases.flatMap(base => (base?.startsWith('/') ? [`${base.replace(/\/+$/, '')}/claude-${uid}`] : []))
+    return [...new Set(roots)]
   }
   const userTmp = (await $.process.run(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'])).stdout.trim().replace(/\/+$/, '')
   return [`/private/tmp/claude-${uid}`, `${userTmp}/claude-${uid}`]
