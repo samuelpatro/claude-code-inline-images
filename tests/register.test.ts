@@ -2,11 +2,12 @@ import type { Args, On, RenderElement, RenderInput } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
 /** The machine the mod runs on; `missing` names a program that is not installed. */
-type Host = { platform: 'macos' | 'linux'; root: string; uid: string; tmpdir?: string; missing?: string }
+type Host = { platform: 'macos' | 'linux'; root: string; uid: string; tmpdir?: string; home?: string; missing?: string }
 
 const MAC: Host = { platform: 'macos', root: '/private/tmp/claude-501', uid: '501' }
-// TMPDIR as libpam-tmpdir sets it, with the trailing slash it may carry.
-const LINUX: Host = { platform: 'linux', root: '/tmp/user/1000/claude-1000', uid: '1000', tmpdir: '/tmp/user/1000/' }
+// TMPDIR as libpam-tmpdir sets it, with the trailing slash it may carry. HOME as
+// Fedora Atomic has it: macOS, where the tests may run, mounts /home from the network.
+const LINUX: Host = { platform: 'linux', root: '/tmp/user/1000/claude-1000', uid: '1000', tmpdir: '/tmp/user/1000/', home: '/var/home/u' }
 const FOLDER = `${MAC.root}/-Users-x/s1/images`
 
 /** Answers the engine calls the mod makes: files, sips or ImageMagick, and the paste folder. */
@@ -14,7 +15,7 @@ function machine(on: On, runs: Args<'process.run'>[] = [], host = MAC) {
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('session.info', () => ({ value: { transcriptPath: '/tmp/t.jsonl', platform: host.platform } }))
-  on('env.get', ($, e) => ({ value: e.name === 'TMPDIR' ? host.tmpdir : undefined }))
+  on('env.get', ($, e) => ({ value: e.name === 'TMPDIR' ? host.tmpdir : e.name === 'HOME' ? host.home : undefined }))
   on('ui.invalidate', () => ({ value: undefined }))
   on('session.id', () => ({ value: 's1' }))
   on('fs.list', ($, e) => ({
@@ -59,7 +60,9 @@ test('a pasted image draws framed under the prompt, from a small thumbnail', asy
   expect(await $.ui.render(input)).toMatchObject(ROW)
   await clock.advance(500)
   const drawn = JSON.stringify(await $.ui.render(input))
-  expect(drawn).toContain('/private/tmp/inline-images-cache/')
+  // The user's own cache folder (`getconf DARWIN_USER_CACHE_DIR`), made private.
+  expect(drawn).toContain('"file":"/var/x/inline-images/')
+  expect(runs.some(run => run.argv.join(' ') === '/bin/mkdir -p -m 700 /var/x/inline-images')).toBe(true)
   expect(drawn).toContain("╭─")
   expect(drawn).toContain(`"path":"${FOLDER}/2.png"`)
   expect(drawn).toContain('1200×800')
@@ -140,13 +143,37 @@ test('on Linux a paste is found under TMPDIR and drawn from an ImageMagick thumb
   await $.ui.render(input)
   await clock.advance(500)
   const drawn = JSON.stringify(await $.ui.render(input))
-  expect(drawn).toContain('"file":"/tmp/inline-images-cache/')
+  // ~/.cache, never a folder in /tmp that another user could make first.
+  expect(drawn).toContain('"file":"/var/home/u/.cache/inline-images/')
   expect(drawn).toContain(`"path":"${LINUX.root}/-Users-x/s1/images/1.png"`)
   expect(drawn).toContain('1200×800')
-  expect(runs.some(run => run.argv[0] === 'identify' && run.argv.includes(`${LINUX.root}/-Users-x/s1/images/1.png[0]`))).toBe(true)
-  expect(runs.some(run => run.argv[0] === 'convert' && run.argv.includes('480x480'))).toBe(true)
+  expect(runs.some(run => run.argv.join(' ') === 'mkdir -p -m 700 /var/home/u/.cache/inline-images')).toBe(true)
+  // The decoder is named, so the file's content cannot pick a script format.
+  expect(runs.some(run => run.argv[0] === 'identify' && run.argv.includes(`png:${LINUX.root}/-Users-x/s1/images/1.png[0]`))).toBe(true)
+  expect(runs.some(run => run.argv[0] === 'convert' && run.argv.includes(`png:${LINUX.root}/-Users-x/s1/images/1.png[0]`) && run.argv.includes('480x480'))).toBe(true)
   // Programs come from PATH: NixOS has no /usr/bin/id or /bin/mkdir.
   expect(runs.some(run => run.argv[0]?.startsWith('/'))).toBe(false)
+})
+
+test('on Linux a paste under /tmp is found while TMPDIR points elsewhere', async ($, on) => {
+  const clock = mock.clock(on, { now: 10_000 })
+  const host: Host = { ...LINUX, root: '/tmp/claude-1000' }
+  on('ui.render', { component: 'UserMessage' }, () => ({ type: 'Text', children: ['> [Image #1] look'] }))
+  machine(on, [], host)
+  const input = {
+    component: 'UserMessage',
+    surface: 'terminal',
+    requestId: 'm1',
+    viewport: { columns: 120, rows: 40 },
+    props: { text: '[Image #1] look', origin: { kind: 'composer' }, isExpanded: false },
+  } as RenderInput<'UserMessage'>
+
+  await $.session.start(START)
+  await $.ui.render(input)
+  await clock.advance(500)
+  await $.ui.render(input)
+  await clock.advance(500)
+  expect(JSON.stringify(await $.ui.render(input))).toContain(`"path":"${host.root}/-Users-x/s1/images/1.png"`)
 })
 
 test('on Linux without ImageMagick a toast says so once', async ($, on) => {
