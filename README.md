@@ -28,7 +28,7 @@ Claude Code only draws pictures in terminals it recognizes by name. In cmux and 
 
 ## cmux panels
 
-In [cmux](https://cmux.com), a click on a picture opens it in the pane beside Claude (a new browser split on the right when there is none) without taking focus from the terminal. Elsewhere it opens in your default image app.
+In [cmux](https://cmux.com), a click on a picture or its `↗` button opens it in the pane beside Claude (a new browser split on the right when there is none) without taking focus from the terminal. Elsewhere both open it in your default image app.
 
 ![A screenshot opened in a cmux panel beside Claude](docs/images/cmux-panel.png)
 

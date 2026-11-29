@@ -1,6 +1,8 @@
 import type { Args, On, RenderElement, RenderInput } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
+const CMUX = '/Applications/cmux.app/Contents/Resources/bin/cmux'
+
 /** The machine the mod runs on; `missing` names a program that is not installed. */
 type Host = { platform: 'macos' | 'linux'; root: string; uid: string; tmpdir?: string; home?: string; missing?: string }
 
@@ -15,13 +17,14 @@ function machine(on: On, runs: Args<'process.run'>[] = [], host = MAC) {
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('session.info', () => ({ value: { transcriptPath: '/tmp/t.jsonl', platform: host.platform } }))
-  on('env.get', ($, e) => ({ value: e.name === 'TMPDIR' ? host.tmpdir : e.name === 'HOME' ? host.home : undefined }))
   on('ui.invalidate', () => ({ value: undefined }))
   on('session.id', () => ({ value: 's1' }))
   on('fs.list', ($, e) => ({
     value: e.path === host.root ? [{ name: '-Users-x', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] : [],
   }))
-  on('fs.exists', ($, e) => ({ value: e.path === `${host.root}/-Users-x/s1/images` }))
+  on('env.get', ($, e) => ({ value: ({ TMPDIR: host.tmpdir, HOME: host.home, CMUX_SURFACE_ID: 'surface:1' } as Record<string, string | undefined>)[e.name] }))
+  // cmux is a macOS app: only the Mac host has it.
+  on('fs.exists', ($, e) => ({ value: e.path === `${host.root}/-Users-x/s1/images` || (host.platform === 'macos' && e.path === CMUX) }))
   on('fs.stat', () => ({ value: { kind: 'file', size: 1000, mtimeMs: 1, isLink: false } }))
   on('process.run', ($, e) => {
     runs.push(e)
@@ -30,9 +33,16 @@ function machine(on: On, runs: Args<'process.run'>[] = [], host = MAC) {
     // and `identify -ping -format <format> <files>` one line pair per file.
     const sips = e.argv.slice(5).map(file => `${file}\n  pixelWidth: 1200\n  pixelHeight: 800\n`).join('')
     const identify = e.argv.slice(4).map(() => 'pixelWidth: 1200\npixelHeight: 800\n').join('')
-    const stdout = ['/usr/bin/id', 'id'].includes(e.argv[0] ?? '') ? `${host.uid}\n` : e.argv.includes('-g') ? sips : e.argv[0] === 'identify' ? identify : '/var/x/\n'
+    const stdout = e.argv[0] === CMUX ? cmuxAnswer(e.argv[1]) : ['/usr/bin/id', 'id'].includes(e.argv[0] ?? '') ? `${host.uid}\n` : e.argv.includes('-g') ? sips : e.argv[0] === 'identify' ? identify : '/var/x/\n'
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
+}
+
+/** cmux with Claude in pane:1 and one more pane beside it, besides the dock. */
+function cmuxAnswer(command: string | undefined): string {
+  if (command === 'identify') return JSON.stringify({ focused: { workspace_ref: 'workspace:1', pane_ref: 'pane:1' } })
+  if (command === 'list-panes') return '* pane:1  [1 surfaces]  [focused]\n  pane:2  [1 surfaces]\n  pane:9  [0 surfaces]  [dock:global]\n'
+  return ''
 }
 
 const START = { cwd: '/Users/x', surface: 'terminal', isInteractive: true } as const
@@ -202,4 +212,60 @@ test('on Linux without ImageMagick a toast says so once', async ($, on) => {
 
   expect(toasts.length).toBe(1)
   expect(toasts[0]).toContain('ImageMagick')
+})
+
+test('the open button puts the picture in the cmux pane beside Claude', async ($, on) => {
+  const clock = mock.clock(on)
+  const runs: Args<'process.run'>[] = []
+  on('ui.render', { component: 'ToolUse' }, () => ({ type: 'Text', children: ['Read(shot.png)'] }))
+  machine(on, runs)
+  const row = {
+    plugin: 'inline-images',
+    component: 'ToolUse',
+    surface: 'terminal',
+    requestId: 'toolu_4',
+    viewport: { columns: 120, rows: 40 },
+    props: { tool_use_id: 'toolu_4', tool: 'Read', input: { file_path: '/tmp/z/shot.png' }, isRunning: false, isErrored: false, isInterrupted: false },
+  } as const
+
+  await $.session.start(START)
+  const ui = await $.ui.mount(row)
+  await clock.advance(500)
+  await ui.redraw()
+  await ui.press({ key: 'open-image-0' })
+  await clock.settle()
+
+  const opened = runs.filter(run => run.argv[0] === CMUX && run.argv[1] === 'open')
+  expect(opened.map(run => run.argv)).toEqual([[CMUX, 'open', '/tmp/z/shot.png', '--workspace', 'workspace:1', '--pane', 'pane:2', '--focus', 'false']])
+  expect(runs.some(run => run.argv[0] === '/usr/bin/open')).toBe(false)
+  await ui.unmount()
+})
+
+test('on Linux the open button hands the picture to xdg-open', async ($, on) => {
+  const clock = mock.clock(on)
+  const spawned: (readonly string[])[] = []
+  on('ui.render', { component: 'ToolUse' }, () => ({ type: 'Text', children: ['Read(shot.png)'] }))
+  machine(on, [], LINUX)
+  on('process.spawn', async function* ($, e) {
+    spawned.push(e.argv)
+    return { value: { code: 0, signal: null } }
+  })
+  const row = {
+    plugin: 'inline-images',
+    component: 'ToolUse',
+    surface: 'terminal',
+    requestId: 'toolu_5',
+    viewport: { columns: 120, rows: 40 },
+    props: { tool_use_id: 'toolu_5', tool: 'Read', input: { file_path: '/tmp/z/shot.png' }, isRunning: false, isErrored: false, isInterrupted: false },
+  } as const
+
+  await $.session.start(START)
+  const ui = await $.ui.mount(row)
+  await clock.advance(500)
+  await ui.redraw()
+  await ui.press({ key: 'open-image-0' })
+  await clock.settle()
+
+  expect(spawned).toEqual([['xdg-open', '/tmp/z/shot.png']])
+  await ui.unmount()
 })
