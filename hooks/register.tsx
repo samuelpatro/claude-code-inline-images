@@ -8,6 +8,7 @@ type Cells = { columns: number; rows: number }
 const MARKER = /\[Image #(\d+)\]/g
 const IMAGE_PATH = /\/[^\s'"`<>|;]+\.(?:png|jpe?g|gif|webp|heic|tiff?|bmp)\b/gi
 const CMUX = '/Applications/cmux.app/Contents/Resources/bin/cmux'
+const PLUGIN = 'inline-images'
 // The ImageMagick decoder for each extension. Naming it keeps ImageMagick from
 // picking one by the file's content, so an SVG or PostScript file saved under
 // an image name never reaches those decoders (or Ghostscript).
@@ -78,6 +79,8 @@ const namedByRow = new Map<string, { size: number; paths: string[] }>()
 // The first tool row that named each image file: later rows naming it again
 // (a screenshot, then a Read of it) show nothing more.
 const firstRow = new Map<string, string>()
+// The picture whose open button was just pressed, for the `ui.press` hook.
+let pressed: string | undefined
 
 export const register: Register = on => {
   // Pasted images not sent yet show above the prompt box. Claude Code saves a
@@ -145,7 +148,7 @@ export const register: Register = on => {
     if (!folder) return row
     request(markers.map(n => `${folder}/${n}.png`))
     const shown = markers.flatMap(n => shownOf(`${folder}/${n}.png`, `#${n}`))
-    return gallery($.ui.resolve(e), row, shown, e.viewport?.columns, actionsOf($))
+    return gallery($.ui.resolve(e), row, shown, e.viewport?.columns, ACTIONS)
   })
 
   // A tool call that named an image file (Claude read it, wrote it, or took a
@@ -154,7 +157,7 @@ export const register: Register = on => {
     const row = await next(e)
     if (e.surface !== 'terminal' || e.props.isRunning) return row
     const shown = toolImages([e.props.input], e.requestId)
-    return gallery($.ui.resolve(e), row, shown, e.viewport?.columns, actionsOf($))
+    return gallery($.ui.resolve(e), row, shown, e.viewport?.columns, ACTIONS)
   })
 
   // A collapsed group (`Read 3 files`): the pictures of all its calls under its line.
@@ -162,23 +165,38 @@ export const register: Register = on => {
     const row = await next(e)
     if (e.surface !== 'terminal' || e.props.isExpanded || e.props.isActive) return row
     const shown = toolImages(e.props.calls.map(call => call.input), e.requestId)
-    return gallery($.ui.resolve(e), row, shown, e.viewport?.columns, actionsOf($))
+    return gallery($.ui.resolve(e), row, shown, e.viewport?.columns, ACTIONS)
   })
 
   // A click on a picture opens it in a cmux preview tab.
   on('ui.message', async ($, e, next) => {
     const path = (e.data as { path?: unknown } | undefined)?.path
     if (!e.element.startsWith('hit-') || typeof path !== 'string') return next(e)
-    void openFile($, path, true)
+    void openFile($, path)
     return {}
+  })
+
+  // The open button (`↗`) does the same. Its `onPress` only names the picture:
+  // the `$` of the draw that made the button is spent by the time it is pressed,
+  // so the press's own `$` opens it.
+  on('ui.press', async ($, e, next) => {
+    if (e.plugin !== PLUGIN || !e.element.startsWith('open-')) return next(e)
+    pressed = undefined
+    const result = await next(e)
+    const path = pressed
+    pressed = undefined
+    if (path) void openFile($, path)
+    return result
   })
 }
 
-/** What a picture's buttons do, made in each hook from its own `$`. */
+/** What a picture's buttons do. */
 type Actions = { open: (path: string) => void }
 
-function actionsOf($: EngineInterface): Actions {
-  return { open: path => void openFile($, path, false) }
+const ACTIONS: Actions = {
+  open: path => {
+    pressed = path
+  },
 }
 
 /**
@@ -456,14 +474,14 @@ function hashOf(text: string): string {
 }
 
 /**
- * Opens an image. In cmux, a click puts it in the split beside Claude: the
- * workspace's other pane, or a new browser split on the right when there is
- * none (later clicks reuse it). The Open button, and anywhere outside cmux,
- * hand it to the default app: `open` on macOS, `xdg-open` on Linux.
+ * Opens an image. In cmux, it goes in the split beside Claude: the workspace's
+ * other pane, or a new browser split on the right when there is none (later
+ * opens reuse it). Outside cmux, the default app opens it: `open` on macOS,
+ * `xdg-open` on Linux.
  */
-async function openFile($: EngineInterface, path: string, inCmux: boolean): Promise<void> {
+async function openFile($: EngineInterface, path: string): Promise<void> {
   try {
-    const clicked = inCmux ? await clickedPane($) : undefined
+    const clicked = await clickedPane($)
     if (!clicked) {
       const { exitCode, stderr } = isMac ? await $.process.run(['/usr/bin/open', path]) : await xdgOpen($, path)
       if (exitCode !== 0) $.ui.toast(`Could not open ${path.slice(path.lastIndexOf('/') + 1)}: ${stderr.trim()}`)
