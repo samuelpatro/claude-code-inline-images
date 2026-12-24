@@ -4,7 +4,7 @@ import { expect, mock, test } from 'claude-code/testing'
 const CMUX = '/Applications/cmux.app/Contents/Resources/bin/cmux'
 
 /** The machine the mod runs on; `missing` names a program that is not installed. */
-type Host = { platform: 'macos' | 'linux'; root: string; uid: string; tmpdir?: string; home?: string; missing?: string }
+type Host = { platform: 'macos' | 'linux'; root: string; uid: string; tmpdir?: string; home?: string; missing?: string; lonePane?: boolean }
 
 const MAC: Host = { platform: 'macos', root: '/private/tmp/claude-501', uid: '501' }
 // TMPDIR as libpam-tmpdir sets it, with the trailing slash it may carry. HOME as
@@ -33,15 +33,15 @@ function machine(on: On, runs: Args<'process.run'>[] = [], host = MAC) {
     // and `identify -ping -format <format> <files>` one line pair per file.
     const sips = e.argv.slice(5).map(file => `${file}\n  pixelWidth: 1200\n  pixelHeight: 800\n`).join('')
     const identify = e.argv.slice(4).map(() => 'pixelWidth: 1200\npixelHeight: 800\n').join('')
-    const stdout = e.argv[0] === CMUX ? cmuxAnswer(e.argv[1]) : ['/usr/bin/id', 'id'].includes(e.argv[0] ?? '') ? `${host.uid}\n` : e.argv.includes('-g') ? sips : e.argv[0] === 'identify' ? identify : '/var/x/\n'
+    const stdout = e.argv[0] === CMUX ? cmuxAnswer(e.argv[1], host) : ['/usr/bin/id', 'id'].includes(e.argv[0] ?? '') ? `${host.uid}\n` : e.argv.includes('-g') ? sips : e.argv[0] === 'identify' ? identify : '/var/x/\n'
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
 }
 
-/** cmux with Claude in pane:1 and one more pane beside it, besides the dock. */
-function cmuxAnswer(command: string | undefined): string {
+/** cmux with Claude in pane:1 and, unless `lonePane`, one more pane beside it, besides the dock. */
+function cmuxAnswer(command: string | undefined, host: Host): string {
   if (command === 'identify') return JSON.stringify({ focused: { workspace_ref: 'workspace:1', pane_ref: 'pane:1' } })
-  if (command === 'list-panes') return '* pane:1  [1 surfaces]  [focused]\n  pane:2  [1 surfaces]\n  pane:9  [0 surfaces]  [dock:global]\n'
+  if (command === 'list-panes') return `* pane:1  [1 surfaces]  [focused]\n${host.lonePane ? '' : '  pane:2  [1 surfaces]\n'}  pane:9  [0 surfaces]  [dock:global]\n`
   return ''
 }
 
@@ -131,6 +131,35 @@ test('several images in one tool call are sized by a single sips run', async ($,
   for (const name of ['a.png', 'b.jpg', 'c.webp']) expect(drawn).toContain(`"path":"/tmp/y/${name}"`)
   expect(runs.filter(run => run.argv.includes('-g')).length).toBe(1)
   expect(runs.filter(run => run.argv.includes('-Z')).length).toBe(3)
+})
+
+test('image paths with spaces show, from a file path, quotes or backslash escapes', async ($, on) => {
+  const clock = mock.clock(on)
+  on('ui.render', { component: 'ToolUse' }, () => ({ type: 'Text', children: ['Bash(open)'] }))
+  machine(on)
+  // macOS names screenshots with spaces, and a narrow no-break space before AM/PM.
+  const SCREENSHOT = '/tmp/x/Screenshot 2026-12-20 at 10.11.12\u202fAM.png'
+  const rowOf = (requestId: string, tool: string, input: Record<string, string>) =>
+    ({
+      component: 'ToolUse',
+      surface: 'terminal',
+      requestId,
+      viewport: { columns: 120, rows: 40, isFullscreen: true },
+      props: { tool_use_id: requestId, tool, input, isRunning: false, isErrored: false, isInterrupted: false },
+    }) as RenderInput<'ToolUse'>
+  const read = rowOf('toolu_6', 'Read', { file_path: SCREENSHOT })
+  const bash = rowOf('toolu_7', 'Bash', { command: `cp "/tmp/y/my shot.png" '/tmp/y/your shot.gif' /tmp/y/old\\ pic.jpg /tmp/y/plain.webp` })
+
+  await $.session.start(START)
+  await $.ui.render(read)
+  await $.ui.render(bash)
+  await clock.advance(500)
+  expect(JSON.stringify(await $.ui.render(read))).toContain(`"path":"${SCREENSHOT}"`)
+  const drawn = JSON.stringify(await $.ui.render(bash))
+  for (const path of ['/tmp/y/my shot.png', '/tmp/y/your shot.gif', '/tmp/y/old pic.jpg', '/tmp/y/plain.webp']) {
+    expect(drawn).toContain(`"path":"${path}"`)
+  }
+  expect(drawn).not.toContain('"path":"/tmp/y/old\\\\ pic.jpg"')
 })
 
 test('on Linux a paste is found under TMPDIR and drawn from an ImageMagick thumbnail', async ($, on) => {
@@ -238,6 +267,32 @@ test('the open button puts the picture in the cmux pane beside Claude', async ($
   const opened = runs.filter(run => run.argv[0] === CMUX && run.argv[1] === 'open')
   expect(opened.map(run => run.argv)).toEqual([[CMUX, 'open', '/tmp/z/shot.png', '--workspace', 'workspace:1', '--pane', 'pane:2', '--focus', 'false']])
   expect(runs.some(run => run.argv[0] === '/usr/bin/open')).toBe(false)
+  await ui.unmount()
+})
+
+test('the open button opens a new cmux pane at an encoded file URL when Claude is alone', async ($, on) => {
+  const clock = mock.clock(on)
+  const runs: Args<'process.run'>[] = []
+  on('ui.render', { component: 'ToolUse' }, () => ({ type: 'Text', children: ['Read(shot.png)'] }))
+  machine(on, runs, { ...MAC, lonePane: true })
+  const row = {
+    plugin: 'inline-images',
+    component: 'ToolUse',
+    surface: 'terminal',
+    requestId: 'toolu_8',
+    viewport: { columns: 120, rows: 40 },
+    props: { tool_use_id: 'toolu_8', tool: 'Read', input: { file_path: '/tmp/z/my shot #2.png' }, isRunning: false, isErrored: false, isInterrupted: false },
+  } as const
+
+  await $.session.start(START)
+  const ui = await $.ui.mount(row)
+  await clock.advance(500)
+  await ui.redraw()
+  await ui.press({ key: 'open-image-0' })
+  await clock.settle()
+
+  const opened = runs.filter(run => run.argv[0] === CMUX && run.argv[1] === 'new-pane')
+  expect(opened.map(run => run.argv[run.argv.indexOf('--url') + 1])).toEqual(['file:///tmp/z/my%20shot%20%232.png'])
   await ui.unmount()
 })
 
