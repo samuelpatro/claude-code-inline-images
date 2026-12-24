@@ -6,7 +6,14 @@ type Shown = { label: string; picture: Picture }
 type Cells = { columns: number; rows: number }
 
 const MARKER = /\[Image #(\d+)\]/g
-const IMAGE_PATH = /\/[^\s'"`<>|;]+\.(?:png|jpe?g|gif|webp|heic|tiff?|bmp)\b/gi
+const IMAGE_EXTENSION = String.raw`\.(?:png|jpe?g|gif|webp|heic|tiff?|bmp)`
+// A whole value under a path key, such as Read's `file_path`.
+const WHOLE_IMAGE_PATH = new RegExp(String.raw`^/[^\n]*${IMAGE_EXTENSION}$`, 'i')
+// In a command: a quoted path, or a bare one whose spaces are backslash-escaped.
+// Shells split words on space, tab and newline only, so a macOS screenshot's
+// narrow no-break space stays inside the word.
+const QUOTED_IMAGE_PATH = new RegExp(String.raw`(["'])(/[^"'\n]*?${IMAGE_EXTENSION})\1`, 'gi')
+const BARE_IMAGE_PATH = new RegExp(String.raw`/(?:\\ |[^ \t\r\n'"\`<>|;\\])+${IMAGE_EXTENSION}\b`, 'gi')
 const CMUX = '/Applications/cmux.app/Contents/Resources/bin/cmux'
 const PLUGIN = 'inline-images'
 // The ImageMagick decoder for each extension. Naming it keeps ImageMagick from
@@ -303,11 +310,11 @@ function shownOf(path: string, label: string): Shown[] {
 
 /** The image files named anywhere in these tool inputs, as far as they are loaded. */
 function toolImages(inputs: unknown[], requestId: string): Shown[] {
-  const texts = inputs.flatMap(stringsIn)
-  const size = texts.reduce((sum, text) => sum + text.length, 0)
+  const texts = inputs.flatMap(value => stringsIn(value))
+  const size = texts.reduce((sum, { text }) => sum + text.length, 0)
   let named = namedByRow.get(requestId)
   if (named?.size !== size) {
-    named = { size, paths: [...new Set(texts.flatMap(text => text.match(IMAGE_PATH) ?? []))] }
+    named = { size, paths: [...new Set(texts.flatMap(imagePathsIn))] }
     namedByRow.set(requestId, named)
     for (const path of named.paths) if (!firstRow.has(path)) firstRow.set(path, requestId)
   }
@@ -316,11 +323,19 @@ function toolImages(inputs: unknown[], requestId: string): Shown[] {
   return paths.flatMap(path => shownOf(path, path.slice(path.lastIndexOf('/') + 1)))
 }
 
-function stringsIn(value: unknown): string[] {
-  if (typeof value === 'string') return [value]
-  if (Array.isArray(value)) return value.flatMap(stringsIn)
-  if (value && typeof value === 'object') return Object.values(value).flatMap(stringsIn)
+/** Every string in a tool input, with whether its key names one file (`file_path`, `filePath`, `path`). */
+function stringsIn(value: unknown, key = ''): { text: string; isPath: boolean }[] {
+  if (typeof value === 'string') return [{ text: value, isPath: /(?:^|_)path$|[a-z]Path$/.test(key) }]
+  if (Array.isArray(value)) return value.flatMap(item => stringsIn(item, key))
+  if (value && typeof value === 'object') return Object.entries(value).flatMap(([name, item]) => stringsIn(item, name))
   return []
+}
+
+function imagePathsIn({ text, isPath }: { text: string; isPath: boolean }): string[] {
+  if (isPath) return WHOLE_IMAGE_PATH.test(text) ? [text] : []
+  const quoted = [...text.matchAll(QUOTED_IMAGE_PATH)].map(match => match[2] ?? '')
+  const bare = text.replace(QUOTED_IMAGE_PATH, ' ').match(BARE_IMAGE_PATH) ?? []
+  return [...quoted, ...bare.map(path => path.replaceAll('\\ ', ' '))]
 }
 
 function markersOf(text: string): number[] {
@@ -491,7 +506,7 @@ async function openFile($: EngineInterface, path: string): Promise<void> {
     const pane = await otherPane($, workspace, clicked.pane)
     const { exitCode, stderr } = pane
       ? await $.process.run([CMUX, 'open', path, '--workspace', workspace, '--pane', pane, '--focus', 'false'])
-      : await $.process.run([CMUX, 'new-pane', '--type', 'browser', '--direction', 'right', '--workspace', workspace, '--url', `file://${path}`, '--focus', 'false'])
+      : await $.process.run([CMUX, 'new-pane', '--type', 'browser', '--direction', 'right', '--workspace', workspace, '--url', `file://${path.split('/').map(encodeURIComponent).join('/')}`, '--focus', 'false'])
     if (exitCode !== 0) $.ui.toast(`Could not open ${path.slice(path.lastIndexOf('/') + 1)}: ${stderr.trim()}`)
   } catch (error) {
     $.ui.log(`inline-images: ${String(error)}`, { to: 'debug' })
